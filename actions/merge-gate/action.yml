@@ -1,0 +1,89 @@
+name: Merge gate
+description: Serialize squash merges and verify pull request evidence on main
+inputs:
+  mode:
+    description: drain, validate-config or check-main-proof
+    required: true
+    default: drain
+  config:
+    description: Repository-relative TOML path
+    required: true
+  token:
+    description: Read token for preflight and verification
+    required: false
+    default: ${{ github.token }}
+  app_client_id:
+    description: GitHub App client ID for drain
+    required: false
+  app_private_key:
+    description: GitHub App private key for drain
+    required: false
+outputs:
+  proved:
+    description: Whether the main tree has a valid proof
+    value: ${{ steps.read.outputs.proved }}
+  proved_steps:
+    description: Comma-separated step identifiers from the verified proof
+    value: ${{ steps.read.outputs.proved_steps }}
+runs:
+  using: composite
+  steps:
+    - name: Check queue
+      id: precheck
+      if: inputs.mode == 'drain'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        CONFIG: ${{ inputs.config }}
+      run: python3 -IB "$GITHUB_ACTION_PATH/merge_gate.py" --config "$CONFIG" precheck
+
+    - name: Read configuration from main
+      if: steps.precheck.outputs.ready == 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        token: ${{ inputs.token }}
+        ref: refs/heads/main
+        fetch-depth: 1
+        sparse-checkout: ${{ inputs.config }}
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+
+    - name: Issue repository token
+      if: steps.precheck.outputs.ready == 'true'
+      id: app
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      env:
+        NODE_USE_ENV_PROXY: "1"
+      with:
+        client-id: ${{ inputs.app_client_id }}
+        private-key: ${{ inputs.app_private_key }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ github.event.repository.name }}
+        permission-contents: write
+        permission-pull-requests: write
+        permission-workflows: write
+        permission-issues: write
+        permission-checks: read
+        permission-actions: read
+
+    - name: Drain queue
+      if: steps.precheck.outputs.ready == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        CONFIG: ${{ inputs.config }}
+      run: python3 -IB "$GITHUB_ACTION_PATH/merge_gate.py" --config "$CONFIG" drain
+
+    - name: Validate configuration or verify main
+      id: read
+      if: inputs.mode != 'drain'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        CONFIG: ${{ inputs.config }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        case "$MODE" in
+          validate-config|check-main-proof) python3 -IB "$GITHUB_ACTION_PATH/merge_gate.py" --config "$CONFIG" "$MODE" ;;
+          *) exit 1 ;;
+        esac
