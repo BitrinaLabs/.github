@@ -12,6 +12,7 @@ import time
 import tomllib
 import zipfile
 import zlib
+from collections import namedtuple
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPException
 from pathlib import Path
@@ -21,6 +22,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = os.getenv("GITHUB_REPOSITORY")
+Run = namedtuple("Run", "id attempt sha conclusion")
 LIMIT = 64 * 1024
 ERRORS = (
     OSError,
@@ -111,7 +113,7 @@ def tip(branch):
     return api("git/ref/heads/" + quote(branch))["object"]["sha"]
 
 
-def latest(workflow, sha, events, merged=False):
+def latest(workflow, sha, events, branch="main", merged=False):
     path = f"actions/workflows/{quote(Path(workflow).name)}/runs"
     runs = pages(path, "workflow_runs", head_sha=sha)
     candidates = (
@@ -122,20 +124,18 @@ def latest(workflow, sha, events, merged=False):
         and r["head_sha"] == sha
         and r["head_repository"]["full_name"] == REPO
         and r["repository"]["full_name"] == REPO
-        and ("push" not in events or r["head_branch"] == "main")
+        and (r["head_branch"] == branch or (merged and not r["head_branch"]))
         and (not merged or r["conclusion"] != "skipped")
     )
     return max(candidates, key=lambda r: r["id"], default=None)
 
 
-def checks(cfg, pr):
+def completed_run(cfg, pr):
     head = pr["head"]
-    run = latest(cfg.pr_workflow, head["sha"], {"pull_request"}, pr["merged_at"])
-    if not run or run["status"] != "completed":
-        return None
-    if run["head_branch"] != head["ref"] and (
-        not pr["merged_at"] or run["head_branch"]
-    ):
+    run = latest(
+        cfg.pr_workflow, head["sha"], {"pull_request"}, head["ref"], pr["merged_at"]
+    )
+    if not run or run["status"] != "completed" or run["conclusion"] == "skipped":
         return None
     links = run["pull_requests"]
     if links:
@@ -145,26 +145,24 @@ def checks(cfg, pr):
             return None
     elif not pr["merged_at"]:
         return None
-    if run["conclusion"] == "skipped":
-        return None
-    if run["conclusion"] != "success":
+    return Run(run["id"], run["run_attempt"], head["sha"], run["conclusion"])
+
+
+def checks(cfg, run):
+    if run.conclusion != "success":
         return False
-    rid, attempt = run["id"], run["run_attempt"]
-    jobs = list(pages(f"actions/runs/{rid}/attempts/{attempt}/jobs", "jobs"))
+    jobs = list(pages(f"actions/runs/{run.id}/attempts/{run.attempt}/jobs", "jobs"))
     for name in set(cfg.required_jobs) | {cfg.proof_job}:
         matches = [j for j in jobs if j["name"] == name]
         if len(matches) != 1:
             return False
         job = matches[0]
-        if (job["run_id"], job["run_attempt"], job["head_sha"]) != (
-            rid,
-            attempt,
-            head["sha"],
-        ):
+        identity = job["run_id"], job["run_attempt"], job["head_sha"]
+        if identity != (run.id, run.attempt, run.sha):
             return None
         if job["status"] != "completed" or job["conclusion"] != "success":
             return False
-    return run
+    return True
 
 
 def download(artifact):
@@ -194,7 +192,7 @@ def download(artifact):
 
 
 def proof(cfg, pr, run, base, tree, github):
-    rid = run["id"]
+    rid = run.id
     name = cfg.proof_artifact_name
     (artifact,) = pages(f"actions/runs/{rid}/artifacts", "artifacts", name=name)
     if artifact["name"] != name or artifact["workflow_run"]["id"] != rid:
@@ -210,7 +208,7 @@ def proof(cfg, pr, run, base, tree, github):
         "pr": pr["number"],
         "head_sha": pr["head"]["sha"],
         "run_id": rid,
-        "run_attempt": run["run_attempt"],
+        "run_attempt": run.attempt,
         "base_sha": base,
         "head_tree": tree,
         "github_tree": github,
@@ -257,11 +255,13 @@ def main_proof(cfg, path):
     (pr,) = pages(f"commits/{head}/pulls")
     if not same_repo(pr) or not pr["merged_at"] or pr["merge_commit_sha"] != head:
         return
-    run = checks(cfg, pr)
-    if run:
+    run = completed_run(cfg, pr)
+    if run and checks(cfg, run):
         tree = git("rev-parse", "HEAD^{tree}")
         github = git("rev-parse", "HEAD:.github")
-        return proof(cfg, pr, run, base, tree, github)
+        steps = proof(cfg, pr, run, base, tree, github)
+        if steps is not None and run == completed_run(cfg, pr):
+            return steps
 
 
 def bypass(cfg, pr, run, main):
@@ -376,11 +376,10 @@ def candidate(cfg, path, n):
         return "Configuration checkout outdated"
     if held(cfg, main) and not labeled(pr, cfg.revert_label):
         return "Main on hold"
-    run = checks(cfg, pr)
-    if run is None:
-        return "Waiting for checks"
-    update = run and needs_update(cfg, path, pr, run, main)
-    for attempt in range(2):
+    run = None if pr["mergeable"] is False else completed_run(cfg, pr)
+    passed = run and checks(cfg, run)
+    update = passed and needs_update(cfg, path, pr, run, main)
+    for attempt in range(3):
         current = api(f"pulls/{n}")
         if (
             not eligible(current, cfg)
@@ -390,10 +389,16 @@ def candidate(cfg, path, n):
             return "Candidate changed"
         if not labeled(current, cfg.revert_label) and held(cfg, main):
             return "Main on hold"
-        if not run:
-            return remove(n, cfg, "Required checks failed.")
+        if run and run != completed_run(cfg, current):
+            return "Checks changed"
         if current["mergeable"] is False:
             return remove(n, cfg, "Resolve merge conflicts.")
+        if passed is None:
+            return "Waiting for checks"
+        if not passed:
+            return remove(n, cfg, "Required checks failed.")
+        if attempt == 2:
+            return remove(n, cfg, "Squash merge blocked.")
         try:
             if update:
                 api(f"pulls/{n}/update-branch", "PUT", {"expected_head_sha": head})
@@ -410,7 +415,6 @@ def candidate(cfg, path, n):
                 raise
         if not attempt:
             time.sleep(2)
-    return remove(n, cfg, "Squash merge blocked.")
 
 
 def emit(message, key="GITHUB_OUTPUT"):
