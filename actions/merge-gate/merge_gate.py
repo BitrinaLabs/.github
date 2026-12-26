@@ -37,6 +37,7 @@ DEFAULTS = {
     "required_jobs": [],
     "high_risk_globs": [],
     "low_risk_allowlist_globs": [],
+    "separate_from_ci_paths": [],
     "max_low_risk_files": 300,
     "proof_schema": "",
     "proof_artifact_name": "verified-tree-proof",
@@ -59,6 +60,9 @@ def config(raw):
             ):
                 raise SystemExit(f"Expected nonempty strings in {key}")
     cfg = SimpleNamespace(**(DEFAULTS | data))
+    for name in cfg.separate_from_ci_paths:
+        if name in (".", "..", ".github") or re.search(r"[/\\*?\[\]]", name):
+            raise SystemExit("Use top-level names in separate_from_ci_paths")
     if not cfg.proof_schema or not cfg.required_jobs or cfg.max_low_risk_files < 0:
         raise SystemExit("Invalid proof_schema, required_jobs or max_low_risk_files")
     modes = data.keys() & {"high_risk_globs", "low_risk_allowlist_globs"}
@@ -259,16 +263,20 @@ def main_proof(cfg, path):
             return steps
 
 
+def root(sha):
+    tree = api(f"git/trees/{sha}")
+    if tree["truncated"]:
+        raise ValueError("Incomplete tree")
+    return {t["path"]: (t["mode"], t["sha"]) for t in tree["tree"]}
+
+
 def bypass(cfg, pr, run, main):
     merge = api(f"git/commits/{pr['merge_commit_sha']}")
     if [p["sha"] for p in merge["parents"]] != [main, pr["head"]["sha"]]:
         return
-    root = api(f"git/trees/{main}")
-    if root["truncated"]:
+    mode, github = root(main)[".github"]
+    if mode != "040000":
         return
-    (github,) = [
-        t["sha"] for t in root["tree"] if t["path"] == ".github" and t["type"] == "tree"
-    ]
     return proof(cfg, pr, run, main, merge["tree"]["sha"], github)
 
 
@@ -290,24 +298,30 @@ def matches(path, patterns):
     return False
 
 
-def needs_update(cfg, path, pr, run, main):
+def admission(cfg, path, pr, run, main):
     head = pr["head"]["sha"]
-    if api(f"compare/{main}...{head}?per_page=1")["behind_by"] == 0:
-        return False
+    behind = api(f"compare/{main}...{head}?per_page=1")["behind_by"] != 0
+    if protected := cfg.separate_from_ci_paths:
+        base, proposed = root(main), root(head)
+        if any(base.get(p) != proposed.get(p) for p in protected):
+            mixed = not behind and base.get(".github") != proposed.get(".github")
+            return behind, "Submit .github changes separately." if mixed else None
+    if not behind:
+        return False, None
     files = list(pages(f"pulls/{pr['number']}/files"))
     if len(files) != pr["changed_files"]:
-        return True
+        return True, None
     paths = {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
+    if path in paths or any(p.startswith(".github/") for p in paths):
+        return True, None
     high = cfg.high_risk_globs
     policy = high or cfg.low_risk_allowlist_globs
-    if path in paths or any(p.startswith(".github/") for p in paths):
-        return True
     risky = any(matches(p, policy) == bool(high) for p in paths)
     if not risky and len(files) <= cfg.max_low_risk_files:
-        return False
+        return False, None
     if any(matches(p, cfg.proof_bypass_exclude_globs) for p in paths):
-        return True
-    return optional_proof(bypass, cfg, pr, run, main) is None
+        return True, None
+    return optional_proof(bypass, cfg, pr, run, main) is None, None
 
 
 def labeled(pr, label):
@@ -340,10 +354,8 @@ def queue(cfg):
 
 
 def held(cfg, main):
-    if any(
-        "pull_request" not in issue
-        for issue in pages("issues", labels=cfg.main_red_label, state="open")
-    ):
+    issues = pages("issues", labels=cfg.main_red_label, state="open")
+    if any("pull_request" not in issue for issue in issues):
         return True
     try:
         if tip(cfg.green_branch) != main:
@@ -373,15 +385,13 @@ def candidate(cfg, path, n):
         return "Main on hold"
     run = None if pr["mergeable"] is False else completed_run(cfg, pr)
     passed = run and checks(cfg, run)
-    update = passed and needs_update(cfg, path, pr, run, main)
+    update, rejection = admission(cfg, path, pr, run, main) if passed else (False, None)
     for attempt in range(3):
         current = api(f"pulls/{n}")
-        if (
-            not eligible(current, cfg)
-            or current["head"]["sha"] != head
-            or tip("main") != main
-        ):
+        if not eligible(current, cfg) or current["head"]["sha"] != head:
             return "Candidate changed"
+        if tip("main") != main:
+            return "Base changed"
         if not labeled(current, cfg.revert_label) and held(cfg, main):
             return "Main on hold"
         if run and run != completed_run(cfg, current):
@@ -392,6 +402,8 @@ def candidate(cfg, path, n):
             return "Waiting for checks"
         if not passed:
             return remove(n, cfg, "Required checks failed.")
+        if rejection:
+            return remove(n, cfg, rejection)
         if attempt == 2:
             return remove(n, cfg, "Squash merge blocked.")
         try:
@@ -445,17 +457,14 @@ def main():
     )
     args = parser.parse_args()
     path = args.config
-    if (
-        not re.fullmatch(r"[\w./-]+", path)
-        or ".." in Path(path).parts
-        or Path(path).is_absolute()
-    ):
+    file = Path(path)
+    if file.is_absolute() or ".." in file.parts or not re.fullmatch(r"[\w./-]+", path):
         raise SystemExit("Expected a repository-relative config path")
     if args.mode == "precheck":
         return emit(f"ready={str(precheck(path)).lower()}")
-    if not Path(path).resolve().is_relative_to(Path.cwd()):
+    if not file.resolve().is_relative_to(Path.cwd()):
         raise SystemExit("Config outside checkout")
-    cfg = config(Path(path).read_bytes())
+    cfg = config(file.read_bytes())
     if args.mode == "drain":
         drain(cfg, path)
     elif args.mode == "check-main-proof":
@@ -466,10 +475,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except ERRORS as error:
-        reason = (
-            f"HTTP {error.code}"
-            if isinstance(error, HTTPError)
-            else type(error).__name__
-        )
+    except ERRORS as e:
+        reason = f"HTTP {e.code}" if isinstance(e, HTTPError) else type(e).__name__
         raise SystemExit(f"Merge gate failed ({reason})") from None

@@ -26,6 +26,7 @@ branch. Restrict changes to trusted workflow definitions and proof producers.
 schema_version = 1
 required_jobs = ["required"]
 high_risk_globs = [".github/**", "tools/**", "project.lock"]
+separate_from_ci_paths = ["tools"]
 proof_schema = "verified-tree-v1"
 proof_bypass_exclude_globs = [".github/**", "tools/**"]
 main_proof_invalidate_paths = ["tools"]
@@ -36,6 +37,13 @@ root-relative. A single star or question mark stays inside a path segment,
 and a double star crosses directories. Use Git pathspecs for
 `main_proof_invalidate_paths`. Job names must match the displayed names in
 the latest workflow attempt, including `proof_job` (default `required`).
+
+Set `separate_from_ci_paths` to literal top-level file or directory names.
+The queue compares these entries in the Git trees of `main` and the PR head.
+If any differ, the branch must include the latest `main` even with a valid
+proof. Once current, the queue rejects a PR that also changes `.github`.
+This includes renames, deletions and mode changes regardless of PR size.
+The default `[]` disables the policy.
 
 A successful PR workflow can publish a single `verified-tree.json` in the
 `verified-tree-proof` artifact. Include `schema`, `repo`, `head_sha`,
