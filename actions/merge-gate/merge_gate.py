@@ -7,7 +7,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import time
 import tomllib
 import zipfile
@@ -16,6 +15,7 @@ from collections import namedtuple
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPException
 from pathlib import Path
+from subprocess import DEVNULL, CalledProcessError, check_output
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -24,14 +24,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 REPO = os.getenv("GITHUB_REPOSITORY")
 Run = namedtuple("Run", "id attempt sha conclusion")
 LIMIT = 64 * 1024
-ERRORS = (
-    OSError,
-    ValueError,
-    TypeError,
-    KeyError,
-    HTTPException,
-    subprocess.CalledProcessError,
-)
+ERRORS = (OSError, ValueError, TypeError, KeyError, HTTPException, CalledProcessError)
 ARCHIVE_ERRORS = (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError)
 DEFAULTS = {
     "schema_version": 1,
@@ -113,12 +106,20 @@ def tip(branch):
     return api("git/ref/heads/" + quote(branch))["object"]["sha"]
 
 
-def latest(workflow, sha, events, branch="main", merged=False):
+def latest(workflow, sha, events, pr=None):
     path = f"actions/workflows/{quote(Path(workflow).name)}/runs"
-    runs = pages(path, "workflow_runs", head_sha=sha)
+    branch = pr["head"]["ref"] if pr else "main"
+    merged = pr and pr["merged_at"]
+
+    def other_pr(run):
+        match run["pull_requests"]:
+            case [{"number": number}] if type(number) is int and number > 0:
+                return number != pr["number"]
+        return False
+
     candidates = (
         r
-        for r in runs
+        for r in pages(path, "workflow_runs", head_sha=sha)
         if r["event"] in events
         and r["path"] == workflow
         and r["head_sha"] == sha
@@ -126,26 +127,24 @@ def latest(workflow, sha, events, branch="main", merged=False):
         and r["repository"]["full_name"] == REPO
         and (r["head_branch"] == branch or (merged and not r["head_branch"]))
         and (not merged or r["conclusion"] != "skipped")
+        and (not pr or not other_pr(r))
     )
     return max(candidates, key=lambda r: r["id"], default=None)
 
 
 def completed_run(cfg, pr):
-    head = pr["head"]
-    run = latest(
-        cfg.pr_workflow, head["sha"], {"pull_request"}, head["ref"], pr["merged_at"]
-    )
+    sha = pr["head"]["sha"]
+    run = latest(cfg.pr_workflow, sha, {"pull_request"}, pr)
     if not run or run["status"] != "completed" or run["conclusion"] == "skipped":
         return None
-    links = run["pull_requests"]
-    if links:
+    if links := run["pull_requests"]:
         if len(links) != 1 or links[0]["number"] != pr["number"]:
             return None
-        if links[0]["head"]["sha"] != head["sha"] or links[0]["base"]["ref"] != "main":
+        if links[0]["head"]["sha"] != sha or links[0]["base"]["ref"] != "main":
             return None
     elif not pr["merged_at"]:
         return None
-    return Run(run["id"], run["run_attempt"], head["sha"], run["conclusion"])
+    return Run(run["id"], run["run_attempt"], sha, run["conclusion"])
 
 
 def checks(cfg, run):
@@ -231,11 +230,7 @@ def same_repo(pr):
 
 
 def git(*args):
-    return (
-        subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL)
-        .decode()
-        .strip()
-    )
+    return check_output(["git", *args], stderr=DEVNULL).decode().strip()
 
 
 def main_proof(cfg, path):
