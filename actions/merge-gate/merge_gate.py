@@ -300,9 +300,10 @@ def matches(path, patterns):
 
 def admission(cfg, path, pr, run, main):
     head = pr["head"]["sha"]
-    behind = api(f"compare/{main}...{head}?per_page=1")["behind_by"] != 0
+    comparison = api(f"compare/{main}...{head}?per_page=1")
+    behind = comparison["behind_by"] != 0
     if protected := cfg.separate_from_ci_paths:
-        base, proposed = root(main), root(head)
+        base, proposed = root(comparison["merge_base_commit"]["sha"]), root(head)
         if any(base.get(p) != proposed.get(p) for p in protected):
             mixed = not behind and base.get(".github") != proposed.get(".github")
             return behind, "Submit .github changes separately." if mixed else None
@@ -314,9 +315,8 @@ def admission(cfg, path, pr, run, main):
     paths = {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
     if path in paths or any(p.startswith(".github/") for p in paths):
         return True, None
-    high = cfg.high_risk_globs
-    policy = high or cfg.low_risk_allowlist_globs
-    risky = any(matches(p, policy) == bool(high) for p in paths)
+    policy = cfg.high_risk_globs or cfg.low_risk_allowlist_globs
+    risky = any(matches(p, policy) == bool(cfg.high_risk_globs) for p in paths)
     if not risky and len(files) <= cfg.max_low_risk_files:
         return False, None
     if any(matches(p, cfg.proof_bypass_exclude_globs) for p in paths):

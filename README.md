@@ -39,8 +39,9 @@ and a double star crosses directories. Use Git pathspecs for
 the latest workflow attempt, including `proof_job` (default `required`).
 
 Set `separate_from_ci_paths` to literal top-level file or directory names.
-The queue compares these entries in the Git trees of `main` and the PR head.
-If any differ, the branch must include the latest `main` even with a valid
+The queue compares these entries between the merge base with `main` and the
+PR head. Changes made only on `main` do not trigger this policy.
+If any entry differs, the branch must include the latest `main` even with a valid
 proof. Once current, the queue rejects a PR that also changes `.github`.
 This includes renames, deletions and mode changes regardless of PR size.
 The default `[]` disables the policy.
